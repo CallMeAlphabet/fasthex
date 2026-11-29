@@ -13,12 +13,18 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::File;
 use std::io::{self, BufWriter, IsTerminal, Read, Seek, SeekFrom, Write};
-use std::sync::mpsc::{channel, sync_channel};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
+use std::sync::Mutex;
 use std::thread;
 
 const READ_BUF: usize = 4 * 1024 * 1024;
 const WRITE_BUF: usize = 4 * 1024 * 1024;
 const PIPE_SIZE_HINT: libc::c_int = 2 * 1024 * 1024;
+const FIFO_PIPE_SIZE: libc::c_int = 1024 * 1024;
+const NBUF: usize = 3;
+const REUSE_GAP: u64 = 16 << 20;
 const _CHUNK_ROWS: usize = (64 * 1024 * 1024) / 76;
 
 static HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
@@ -935,35 +941,50 @@ struct ZeroCopyWriter {
     pipe_w:   libc::c_int,
     stdout:   libc::c_int,
     fallback: bool,
+    fifo:     bool,
 }
 
 impl ZeroCopyWriter {
     fn new() -> io::Result<Self> {
         #[cfg(not(target_os = "linux"))]
         {
-            return Ok(Self { pipe_r: -1, pipe_w: -1, stdout: libc::STDOUT_FILENO, fallback: true });
+            return Ok(Self { pipe_r: -1, pipe_w: -1, stdout: libc::STDOUT_FILENO, fallback: true, fifo: false });
         }
         #[cfg(target_os = "linux")]
         {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         let ok = unsafe { libc::fstat(libc::STDOUT_FILENO, &mut st) == 0 };
         let mode = if ok { st.st_mode & libc::S_IFMT } else { 0 };
+        if mode == libc::S_IFIFO {
+            let fd = libc::STDOUT_FILENO;
+            unsafe {
+                if libc::fcntl(fd, libc::F_GETPIPE_SZ) < FIFO_PIPE_SIZE {
+                    libc::fcntl(fd, libc::F_SETPIPE_SZ, FIFO_PIPE_SIZE);
+                }
+            }
+            let mut n: libc::c_int = 0;
+            let ok = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) } == 0;
+            return Ok(Self { pipe_r: -1, pipe_w: -1, stdout: fd, fallback: !ok, fifo: ok });
+        }
         if mode != libc::S_IFREG {
-            return Ok(Self { pipe_r: -1, pipe_w: -1, stdout: libc::STDOUT_FILENO, fallback: true });
+            return Ok(Self { pipe_r: -1, pipe_w: -1, stdout: libc::STDOUT_FILENO, fallback: true, fifo: false });
         }
         let mut fds = [0i32; 2];
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
             return Err(io::Error::last_os_error());
         }
         unsafe { libc::fcntl(fds[1], libc::F_SETPIPE_SZ, PIPE_SIZE_HINT); }
-        Ok(Self { pipe_r: fds[0], pipe_w: fds[1], stdout: libc::STDOUT_FILENO, fallback: false })
+        Ok(Self { pipe_r: fds[0], pipe_w: fds[1], stdout: libc::STDOUT_FILENO, fallback: false, fifo: false })
         }
     }
 
     fn write_chunk(&mut self, buf: &[u8]) -> io::Result<()> {
         if self.fallback { return self.write_fallback(buf); }
         #[cfg(target_os = "linux")]
-        { return unsafe { self.write_zero_copy(buf) }; }
+        {
+            if self.fifo { return unsafe { self.write_fifo(buf) }; }
+            return unsafe { self.write_zero_copy(buf) };
+        }
         #[cfg(not(target_os = "linux"))]
         { return self.write_fallback(buf); }
     }
@@ -995,6 +1016,40 @@ impl ZeroCopyWriter {
                 }
                 return Err(e);
             }
+        }
+        Ok(())
+    }}
+
+    #[cfg(target_os = "linux")]
+    unsafe fn write_fifo(&mut self, buf: &[u8]) -> io::Result<()> { unsafe {
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let iov = libc::iovec {
+                iov_base: buf.as_ptr().add(pos) as *mut libc::c_void,
+                iov_len:  buf.len() - pos,
+            };
+            let n = libc::vmsplice(self.stdout, &iov, 1, 0);
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::EAGAIN) => {
+                        let mut p = libc::pollfd { fd: self.stdout, events: libc::POLLOUT, revents: 0 };
+                        libc::poll(&mut p, 1, -1);
+                        continue;
+                    }
+                    Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+                        self.fallback = true;
+                        self.fifo = false;
+                        return self.write_fallback(&buf[pos..]);
+                    }
+                    _ => return Err(e),
+                }
+            }
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "vmsplice returned 0"));
+            }
+            pos += n as usize;
         }
         Ok(())
     }}
@@ -1044,6 +1099,320 @@ impl Drop for ZeroCopyWriter {
     fn drop(&mut self) {
         if self.pipe_r >= 0 { unsafe { libc::close(self.pipe_r); } }
         if self.pipe_w >= 0 { unsafe { libc::close(self.pipe_w); } }
+    }
+}
+
+fn spawn_writer(recv_data: Receiver<Vec<u8>>, send_free: Sender<Vec<u8>>, nbuf: usize) -> thread::JoinHandle<io::Result<()>> {
+    thread::spawn(move || -> io::Result<()> {
+        let mut zc = ZeroCopyWriter::new()?;
+        let mut held: VecDeque<(Vec<u8>, u64)> = VecDeque::new();
+        let mut total = 0u64;
+        while let Ok(chunk) = recv_data.recv() {
+            let spliced = zc.fifo;
+            zc.write_chunk(&chunk)?;
+            total += chunk.len() as u64;
+            if spliced {
+                held.push_back((chunk, total));
+            } else {
+                let _ = send_free.send(chunk);
+            }
+            while held.front().is_some_and(|h| total - h.1 >= REUSE_GAP) {
+                let (b, _) = held.pop_front().unwrap();
+                let _ = send_free.send(b);
+            }
+            if held.len() >= nbuf {
+                let (b, _) = held.pop_front().unwrap();
+                let cap = b.capacity();
+                std::mem::forget(b);
+                let _ = send_free.send(vec![0u8; cap]);
+            }
+        }
+        for (b, _) in held {
+            std::mem::forget(b);
+        }
+        Ok(())
+    })
+}
+
+fn worker_threads() -> usize {
+    let logical = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    if let Some(n) = env::var("RAYON_NUM_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0) {
+        return n;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(libc::STDOUT_FILENO, &mut st) } == 0 && st.st_mode & libc::S_IFMT == libc::S_IFIFO {
+            let smt = std::fs::read("/sys/devices/system/cpu/smt/active").map(|v| v.first() == Some(&b'1')).unwrap_or(false);
+            if smt {
+                return (logical / 2).max(2).min(logical);
+            }
+        }
+    }
+    logical
+}
+
+struct OrderedOut {
+    fd:        libc::c_int,
+    fifo:      bool,
+    splice_ok: AtomicBool,
+    total:     AtomicU64,
+    reuse_gap: u64,
+}
+
+impl OrderedOut {
+    fn new() -> Self {
+        let fd = libc::STDOUT_FILENO;
+        let mut fifo = false;
+        let mut pipe_sz = 0u64;
+        #[cfg(target_os = "linux")]
+        {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut st) } == 0 && st.st_mode & libc::S_IFMT == libc::S_IFIFO {
+                let cur = unsafe {
+                    if libc::fcntl(fd, libc::F_GETPIPE_SZ) < FIFO_PIPE_SIZE {
+                        libc::fcntl(fd, libc::F_SETPIPE_SZ, FIFO_PIPE_SIZE);
+                    }
+                    libc::fcntl(fd, libc::F_GETPIPE_SZ)
+                };
+                let mut n: libc::c_int = 0;
+                fifo = cur > 0 && unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) } == 0;
+                pipe_sz = cur.max(0) as u64;
+            }
+        }
+        let reuse_gap = REUSE_GAP.max(pipe_sz * 4);
+        Self { fd, fifo, splice_ok: AtomicBool::new(fifo), total: AtomicU64::new(0), reuse_gap }
+    }
+
+    fn consumed(&self, end: u64) -> bool {
+        self.total.load(Ordering::Acquire).saturating_sub(end) >= self.reuse_gap
+    }
+
+    fn wait_writable(&self) {
+        let mut p = libc::pollfd { fd: self.fd, events: libc::POLLOUT, revents: 0 };
+        unsafe { libc::poll(&mut p, 1, -1); }
+    }
+
+    fn write_iov(&self, iov: &mut [libc::iovec]) -> io::Result<bool> {
+        let mut first = 0usize;
+        let mut spliced = false;
+        while first < iov.len() {
+            if iov[first].iov_len == 0 {
+                first += 1;
+                continue;
+            }
+            let cnt = (iov.len() - first).min(1024) as libc::c_int;
+            let use_splice = cfg!(target_os = "linux") && self.splice_ok.load(Ordering::Relaxed);
+            let n = if use_splice {
+                #[cfg(target_os = "linux")]
+                { unsafe { libc::vmsplice(self.fd, iov[first..].as_ptr(), cnt as usize, 0) } }
+                #[cfg(not(target_os = "linux"))]
+                { 0 }
+            } else {
+                unsafe { libc::writev(self.fd, iov[first..].as_ptr(), cnt) }
+            };
+            if n > 0 {
+                if use_splice {
+                    spliced = true;
+                }
+                let mut left = n as usize;
+                while left > 0 {
+                    let l = iov[first].iov_len;
+                    if left >= l {
+                        left -= l;
+                        iov[first].iov_len = 0;
+                        first += 1;
+                    } else {
+                        iov[first].iov_base = unsafe { (iov[first].iov_base as *mut u8).add(left) } as *mut libc::c_void;
+                        iov[first].iov_len = l - left;
+                        left = 0;
+                    }
+                }
+                continue;
+            }
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "write returned 0"));
+            }
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) => { self.wait_writable(); continue; }
+                Some(libc::EINVAL) | Some(libc::ENOSYS) if use_splice => { self.splice_ok.store(false, Ordering::Relaxed); continue; }
+                _ => return Err(e),
+            }
+        }
+        Ok(spliced)
+    }
+}
+
+struct ReadySlot {
+    seq: AtomicUsize,
+    ptr: AtomicUsize,
+    len: AtomicUsize,
+    buf: AtomicUsize,
+}
+
+fn run_ordered<F>(out: &OrderedOut, nthreads: usize, nblocks: usize, buf_cap: usize, format: F) -> io::Result<()>
+where
+    F: Fn(&mut [u8], usize) -> usize + Sync,
+{
+    if nblocks == 0 {
+        return Ok(());
+    }
+    let ring = if out.fifo {
+        let per = (nthreads * buf_cap) as u64;
+        (((out.reuse_gap + per - 1) / per) as usize + 2).max(3)
+    } else {
+        2
+    };
+    let nbufs = nthreads * ring;
+    let mut bufs: Vec<Vec<u8>> = (0..nbufs).map(|_| vec![0u8; buf_cap]).collect();
+    let bases: Vec<AtomicUsize> = bufs.iter_mut().map(|b| AtomicUsize::new(b.as_mut_ptr() as usize)).collect();
+    let ends: Vec<AtomicU64> = (0..nbufs).map(|_| AtomicU64::new(1)).collect();
+    let nslots = nbufs + 1;
+    let slots: Vec<ReadySlot> = (0..nslots)
+        .map(|_| ReadySlot { seq: AtomicUsize::new(0), ptr: AtomicUsize::new(0), len: AtomicUsize::new(0), buf: AtomicUsize::new(0) })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let turn = AtomicUsize::new(0);
+    let writing = AtomicBool::new(false);
+    let failed = AtomicBool::new(false);
+    let error: Mutex<Option<io::Error>> = Mutex::new(None);
+
+    let drain = || {
+        let mut iov: Vec<libc::iovec> = Vec::with_capacity(64);
+        let mut ids: Vec<(usize, usize)> = Vec::with_capacity(64);
+        loop {
+            if writing.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err() {
+                return;
+            }
+            loop {
+                if failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let t = turn.load(Ordering::Relaxed);
+                iov.clear();
+                ids.clear();
+                while ids.len() < 64 {
+                    let s = &slots[(t + ids.len()) % nslots];
+                    if s.seq.load(Ordering::Acquire) != t + ids.len() + 1 {
+                        break;
+                    }
+                    let len = s.len.load(Ordering::Relaxed);
+                    iov.push(libc::iovec { iov_base: s.ptr.load(Ordering::Relaxed) as *mut libc::c_void, iov_len: len });
+                    ids.push((s.buf.load(Ordering::Relaxed), len));
+                }
+                if ids.is_empty() {
+                    break;
+                }
+                let base = out.total.load(Ordering::Relaxed);
+                match out.write_iov(&mut iov) {
+                    Ok(spliced) => {
+                        let mut acc = base;
+                        for &(b, len) in &ids {
+                            acc += len as u64;
+                            ends[b].store(if spliced { acc + 2 } else { 1 }, Ordering::Release);
+                        }
+                        out.total.store(acc, Ordering::Release);
+                        turn.store(t + ids.len(), Ordering::Release);
+                    }
+                    Err(e) => {
+                        *error.lock().unwrap() = Some(e);
+                        failed.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            writing.store(false, Ordering::SeqCst);
+            let t = turn.load(Ordering::SeqCst);
+            if failed.load(Ordering::SeqCst) || slots[t % nslots].seq.load(Ordering::SeqCst) != t + 1 {
+                return;
+            }
+        }
+    };
+
+    thread::scope(|sc| {
+        for tid in 0..nthreads {
+            let bases = &bases;
+            let ends = &ends;
+            let slots = &slots;
+            let next = &next;
+            let turn = &turn;
+            let failed = &failed;
+            let format = &format;
+            let drain = &drain;
+            sc.spawn(move || {
+                let mut k = 0usize;
+                loop {
+                    let b = tid * ring + k;
+                    let mut spins = 0u32;
+                    loop {
+                        if failed.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let e = ends[b].load(Ordering::Acquire);
+                        if e == 1 || (e > 1 && out.consumed(e - 2)) {
+                            break;
+                        }
+                        if next.load(Ordering::Relaxed) >= nblocks {
+                            return;
+                        }
+                        spins += 1;
+                        if e == 0 && spins % 64 == 0 {
+                            drain();
+                        }
+                        if e > 1 && spins % 64 == 0 {
+                            let claimed = next.load(Ordering::SeqCst);
+                            if claimed < nblocks && turn.load(Ordering::SeqCst) >= claimed {
+                                let mut fresh = vec![0u8; buf_cap];
+                                bases[b].store(fresh.as_mut_ptr() as usize, Ordering::Relaxed);
+                                std::mem::forget(fresh);
+                                ends[b].store(1, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        if spins < 256 {
+                            std::hint::spin_loop();
+                        } else if spins < 1024 {
+                            thread::yield_now();
+                        } else {
+                            thread::sleep(std::time::Duration::from_micros(10));
+                        }
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= nblocks {
+                        return;
+                    }
+                    let base = bases[b].load(Ordering::Relaxed);
+                    let buf = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, buf_cap) };
+                    let len = format(buf, i);
+                    ends[b].store(0, Ordering::Relaxed);
+                    let s = &slots[i % nslots];
+                    s.ptr.store(base, Ordering::Relaxed);
+                    s.len.store(len, Ordering::Relaxed);
+                    s.buf.store(b, Ordering::Relaxed);
+                    s.seq.store(i + 1, Ordering::SeqCst);
+                    drain();
+                    k = (k + 1) % ring;
+                }
+            });
+        }
+    });
+    drain();
+    if out.fifo {
+        for b in bufs {
+            std::mem::forget(b);
+        }
+    }
+    match error.into_inner().unwrap() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn writer_failed(writer: thread::JoinHandle<io::Result<()>>) -> io::Result<()> {
+    match writer.join() {
+        Ok(Err(e)) => Err(e),
+        _ => Err(io::Error::other("writer thread stopped")),
     }
 }
 
@@ -3153,24 +3522,13 @@ fn run_plain_mmap(opts: &Options, data: &[u8]) -> io::Result<()> {
     let task_blocks = 1024usize;
     let buf_cap = chunk_blocks * 64 + 16;
 
-    let (send_data, recv_data) = sync_channel::<Vec<u8>>(1);
+    let (send_data, recv_data) = sync_channel::<Vec<u8>>(NBUF - 1);
     let (send_free, recv_free) = channel::<Vec<u8>>();
-    for _ in 0..2 {
+    for _ in 0..NBUF {
         let buf = vec![0u8; buf_cap];
         send_free.send(buf).unwrap();
     }
-    let writer = thread::spawn(move || -> io::Result<()> {
-        let mut zc = ZeroCopyWriter::new()?;
-        let mut prev: Option<Vec<u8>> = None;
-        while let Ok(chunk) = recv_data.recv() {
-            zc.write_chunk(&chunk)?;
-            if let Some(p) = prev.take() {
-                let _ = send_free.send(p);
-            }
-            prev = Some(chunk);
-        }
-        Ok(())
-    });
+    let writer = spawn_writer(recv_data, send_free, NBUF);
 
     let upper = opts.uppercase;
     let vbmi = cpu_avx512_vbmi();
@@ -3178,7 +3536,7 @@ fn run_plain_mmap(opts: &Options, data: &[u8]) -> io::Result<()> {
     while cursor < blocks {
         let n = (blocks - cursor).min(chunk_blocks);
         let payload = n * 64;
-        let mut chunk_out = recv_free.recv().unwrap();
+        let mut chunk_out = match recv_free.recv() { Ok(b) => b, Err(_) => return writer_failed(writer) };
         chunk_out.resize(payload + 16, 0);
         chunk_out[..payload]
             .par_chunks_mut(task_blocks * 64)
@@ -3191,7 +3549,7 @@ fn run_plain_mmap(opts: &Options, data: &[u8]) -> io::Result<()> {
                 }
             });
         chunk_out.truncate(payload);
-        send_data.send(chunk_out).unwrap();
+        if send_data.send(chunk_out).is_err() { return writer_failed(writer); }
         cursor += n;
     }
     drop(send_data);
@@ -3344,31 +3702,20 @@ fn run_c_include_mmap(opts: &Options, data: &[u8]) -> io::Result<()> {
         so.flush()?;
     }
 
-    let (send_data, recv_data) = sync_channel::<Vec<u8>>(1);
+    let (send_data, recv_data) = sync_channel::<Vec<u8>>(NBUF - 1);
     let (send_free, recv_free) = channel::<Vec<u8>>();
-    for _ in 0..2 {
+    for _ in 0..NBUF {
         let buf = vec![0u8; buf_cap];
         send_free.send(buf).unwrap();
     }
-    let writer = thread::spawn(move || -> io::Result<()> {
-        let mut zc = ZeroCopyWriter::new()?;
-        let mut prev: Option<Vec<u8>> = None;
-        while let Ok(chunk) = recv_data.recv() {
-            zc.write_chunk(&chunk)?;
-            if let Some(p) = prev.take() {
-                let _ = send_free.send(p);
-            }
-            prev = Some(chunk);
-        }
-        Ok(())
-    });
+    let writer = spawn_writer(recv_data, send_free, NBUF);
 
     let upper = opts.uppercase;
     let vbmi = cpu_avx512_vbmi();
     let mut cursor = 0usize;
     while cursor < lines {
         let n = (lines - cursor).min(chunk_lines);
-        let mut chunk_out = recv_free.recv().unwrap();
+        let mut chunk_out = match recv_free.recv() { Ok(b) => b, Err(_) => return writer_failed(writer) };
         chunk_out.resize(n * line_len + 16, 0);
         {
             chunk_out[..n * line_len]
@@ -3391,7 +3738,7 @@ fn run_c_include_mmap(opts: &Options, data: &[u8]) -> io::Result<()> {
                 });
         }
         chunk_out.truncate(n * line_len);
-        send_data.send(chunk_out).unwrap();
+        if send_data.send(chunk_out).is_err() { return writer_failed(writer); }
         cursor += n;
     }
     drop(send_data);
@@ -4298,6 +4645,23 @@ impl Read for MultiReader {
     }
 }
 
+fn tune_threads() {
+    #[cfg(target_os = "linux")]
+    {
+        if env::var_os("RAYON_NUM_THREADS").is_some() { return; }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(libc::STDOUT_FILENO, &mut st) } != 0 { return; }
+        if st.st_mode & libc::S_IFMT != libc::S_IFIFO { return; }
+        let smt = std::fs::read("/sys/devices/system/cpu/smt/active").map(|v| v.first() == Some(&b'1')).unwrap_or(false);
+        if !smt { return; }
+        let logical = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let n = (logical / 2).max(1);
+        if n < logical {
+            let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+        }
+    }
+}
+
 fn main() -> io::Result<()> {
     #[cfg(unix)]
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); }
@@ -4306,6 +4670,8 @@ fn main() -> io::Result<()> {
         Ok(o)  => o,
         Err(e) => { eprintln!("fasthex: {}", e); std::process::exit(1); }
     };
+
+    tune_threads();
 
     if opts.mode == DisplayMode::Reverse {
         let mut reader: Box<dyn Read> = if opts.files.is_empty() || opts.files == ["-"] {
@@ -4499,8 +4865,8 @@ fn run_parallel_scalar(
 
     let first = row_len_at(0);
     let last  = if full_rows > 0 { row_len_at(full_rows - 1) } else { first };
-    let nbuf = 2usize;
     let chunk_target = if file_sz <= 16 * 1024 * 1024 { 4 * 1024 * 1024 } else { 8 * 1024 * 1024 };
+    let nbuf = NBUF.max((REUSE_GAP as usize).div_ceil(chunk_target) + 2);
     let chunk_rows = (chunk_target / first.min(last)).max(1).min(full_rows.max(1));
     let buf_cap    = chunk_rows * first.max(last) + 16;
 
@@ -4521,18 +4887,7 @@ fn run_parallel_scalar(
         send_free.send(buf).unwrap();
     }
 
-    let writer = thread::spawn(move || -> io::Result<()> {
-        let mut zc = ZeroCopyWriter::new()?;
-        let mut prev: Option<Vec<u8>> = None;
-        while let Ok(chunk) = recv_data.recv() {
-            zc.write_chunk(&chunk)?;
-            if let Some(p) = prev.take() {
-                let _ = send_free.send(p);
-            }
-            prev = Some(chunk);
-        }
-        Ok(())
-    });
+    let writer = spawn_writer(recv_data, send_free, nbuf);
 
     let colored_row = !output_line_diverts(opts);
     let variable = opts.mode == DisplayMode::OneByteChar
@@ -4546,7 +4901,7 @@ fn run_parallel_scalar(
         let mut row_cursor = seg_start;
         while row_cursor < seg_end {
             let rows = (seg_end - row_cursor).min(chunk_rows);
-            let mut chunk_out = recv_free.recv().unwrap();
+            let mut chunk_out = match recv_free.recv() { Ok(b) => b, Err(_) => return writer_failed(writer) };
             if variable {
                 let deltas: Vec<i64> = (row_cursor..row_cursor + rows)
                     .into_par_iter()
@@ -4617,7 +4972,7 @@ fn run_parallel_scalar(
                 }
                 chunk_out.truncate(payload);
             }
-            send_data.send(chunk_out).unwrap();
+            if send_data.send(chunk_out).is_err() { return writer_failed(writer); }
             row_cursor += rows;
         }
     }
@@ -4718,41 +5073,27 @@ fn run_parallel_mmap(
 
     let first = row_len_at(0);
     let last  = if full_rows > 0 { row_len_at(full_rows - 1) } else { first };
-    let nbuf = 2usize;
-    let chunk_target = if file_sz <= 16 * 1024 * 1024 { 4 * 1024 * 1024 } else { 8 * 1024 * 1024 };
-    let chunk_rows = (chunk_target / first.min(last)).max(1).min(full_rows.max(1));
-    let buf_cap    = chunk_rows * first.max(last) + 16;
+    let row_max = first.max(last);
+    let out_target = env::var("FASTHEX_BLOCK_KB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v >= 16).unwrap_or(512) * 1024;
+    let block_rows = ((out_target / row_max) / 256 * 256).max(256);
+    let mut blocks_list: Vec<(usize, usize, usize)> = Vec::new();
+    for s in 0..bounds.len() - 1 {
+        let seg_start = bounds[s];
+        let seg_end   = bounds[s + 1];
+        let row_len   = row_len_at(seg_start);
+        let mut r = seg_start;
+        while r < seg_end {
+            let n = (seg_end - r).min(block_rows);
+            blocks_list.push((r, n, row_len));
+            r += n;
+        }
+    }
+    let buf_cap = block_rows * row_max + 64;
 
     #[cfg(unix)]
     unsafe {
         libc::madvise(data.as_ptr() as *mut libc::c_void, data.len(), libc::MADV_WILLNEED);
     }
-
-    let (send_data, recv_data) = sync_channel::<Vec<u8>>(nbuf - 1);
-    let (send_free, recv_free) = channel::<Vec<u8>>();
-    for _ in 0..nbuf {
-        let buf = vec![0u8; buf_cap];
-        #[cfg(unix)]
-        unsafe {
-            #[cfg(target_os = "linux")]
-            libc::madvise(buf.as_ptr() as *mut libc::c_void, buf.len(), libc::MADV_HUGEPAGE);
-        }
-        send_free.send(buf).unwrap();
-    }
-
-    let writer = thread::spawn(move || -> io::Result<()> {
-        let mut zc = ZeroCopyWriter::new()?;
-        let mut prev: Option<Vec<u8>> = None;
-        while let Ok(chunk) = recv_data.recv() {
-            zc.write_chunk(&chunk)?;
-            if let Some(p) = prev.take() {
-                let _ = send_free.send(p);
-            }
-            prev = Some(chunk);
-        }
-        Ok(())
-    });
-
     let use_pairs = use_avx2 && width == 16 && opts.table == CharTable::Ascii
         && core.full.colored.is_none()
         && (core.full.fast.is_some()
@@ -4777,19 +5118,7 @@ fn run_parallel_mmap(
         && core.full.windows.len() == 4 && core.full.ascii_run >= 16;
     let do_color = use_color(opts);
 
-    for s in 0..bounds.len() - 1 {
-        let seg_start = bounds[s];
-        let seg_end   = bounds[s + 1];
-        let row_len   = row_len_at(seg_start);
-        let mut row_cursor = seg_start;
-        while row_cursor < seg_end {
-            let rows = (seg_end - row_cursor).min(chunk_rows);
-
-            let mut chunk_out = recv_free.recv().unwrap();
-            let payload = rows * row_len;
-            chunk_out.resize(payload + 16, 0);
-            {
-                let out_rows = &mut chunk_out[..payload];
+    let format_block = |out_rows: &mut [u8], row_cursor: usize, rows: usize, row_len: usize| {
                 if use_min {
                     let row_len_m = if opts.no_ascii { 42usize } else { 59usize };
                     let lut = if opts.uppercase { HEX_UPPER } else { HEX_LOWER };
@@ -4797,7 +5126,7 @@ fn run_parallel_mmap(
                     let run_pairs = even / 256;
                     let run_end = run_pairs * 256;
                     out_rows[..run_end * row_len_m]
-                        .par_chunks_mut(row_len_m * 256)
+                        .chunks_mut(row_len_m * 256)
                         .enumerate()
                         .for_each(|(i, block)| {
                             let src_off = (row_cursor + i * 256) * width;
@@ -4830,7 +5159,7 @@ fn run_parallel_mmap(
                     let run_rows = even / 256;
                     let run_end = run_rows * 256;
                     out_rows[..run_end * row_len_o]
-                        .par_chunks_mut(row_len_o * 256)
+                        .chunks_mut(row_len_o * 256)
                         .enumerate()
                         .for_each(|(i, block)| {
                             let src_off = (row_cursor + i * 256) * width;
@@ -4861,7 +5190,7 @@ fn run_parallel_mmap(
                     let run_quads = quads / 2;
                     let run_end = run_quads * 8;
                     out_rows[..run_end * row_len]
-                        .par_chunks_mut(row_len * 8)
+                        .chunks_mut(row_len * 8)
                         .enumerate()
                         .for_each(|(i, block)| {
                             let src_off = (row_cursor + i * 8) * width;
@@ -4922,7 +5251,7 @@ fn run_parallel_mmap(
                     if fast_all && core.full.fast.is_some() {
                         let k = core.full.fast.as_ref().unwrap();
                         out_rows[..run_end * row_len]
-                            .par_chunks_mut(row_len * 256)
+                            .chunks_mut(row_len * 256)
                             .enumerate()
                             .for_each(|(i, block)| {
                                 let src_off = (row_cursor + i * 256) * width;
@@ -4952,7 +5281,7 @@ fn run_parallel_mmap(
                     } else {
                         let (idx, sp) = pair_masks(&core.full);
                         out_rows[..run_end * row_len]
-                            .par_chunks_mut(row_len * 8)
+                            .chunks_mut(row_len * 8)
                             .enumerate()
                             .for_each(|(i, block)| {
                                 let src_off = (row_cursor + i * 8) * width;
@@ -4982,7 +5311,7 @@ fn run_parallel_mmap(
                     }
                 } else {
                     out_rows
-                        .par_chunks_mut(row_len)
+                        .chunks_mut(row_len)
                         .enumerate()
                         .for_each(|(i, row)| {
                             let src_off = (row_cursor + i) * width;
@@ -5001,15 +5330,16 @@ fn run_parallel_mmap(
                             }
                         });
                 }
-            }
-            chunk_out.truncate(payload);
-            send_data.send(chunk_out).unwrap();
-            row_cursor += rows;
-        }
-    }
+    };
 
-    drop(send_data);
-    writer.join().unwrap()?;
+    let nthreads = worker_threads().min(blocks_list.len()).max(1);
+    let out = OrderedOut::new();
+    run_ordered(&out, nthreads, blocks_list.len(), buf_cap, |buf, i| {
+        let (start, rows, row_len) = blocks_list[i];
+        let payload = rows * row_len;
+        format_block(&mut buf[..payload], start, rows, row_len);
+        payload
+    })?;
 
     let mut so = io::stdout().lock();
     if tail_len > 0 {
