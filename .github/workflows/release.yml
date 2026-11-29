@@ -42,12 +42,12 @@ jobs:
             use_cross: true
 
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             suffix: x86_64-macos
             use_cross: false
 
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             suffix: aarch64-macos
             use_cross: false
 
