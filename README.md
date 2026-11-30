@@ -40,18 +40,30 @@ fasthex /path/to/file
 
 ## Benchmarks
 
-| File | Mode | Tool | Mean wall time | fasthex speedup |
-|---|---|---|---:|---:|
-| **random-5GiB.bin** | **canonical** | **fasthex 0.3.7** | **3.937 ± 0.451 s** | **—** |
-| random-5GiB.bin | canonical | HastyHex | 22.958 ± 0.602 s | 5.8× |
-| random-5GiB.bin | canonical | xxd | 251.182 ± 24.917 s | 63.8× |
-| **fasthex-16MiB.bin** | **canonical** | **fasthex 0.3.7** | **21.4 ± 1.1 ms** | **—** |
-| fasthex-16MiB.bin | canonical | HastyHex | 68.5 ± 1.3 ms | 3.2× |
-| fasthex-16MiB.bin | canonical | hexyl | 555.5 ± 18.6 ms | 25.9× |
-| fasthex-16MiB.bin | canonical | xxd | 709.6 ± 20.5 ms | 33.1× |
-| fasthex-16MiB.bin | canonical | hexdump | 3367.8 ± 117.6 ms | 157.1× |
-| **fasthex-16MiB.bin** | **plain hex** | **fasthex 0.3.7** | **26.5 ± 6.4 ms** | **—** |
-| fasthex-16MiB.bin | plain hex | xxd | 226.0 ± 3.2 ms | 8.5× |
+### 5GiB random canonical
+
+| Tool | Mean wall time | fasthex speedup |
+|---|---:|---:|
+| **fasthex 0.3.8** | **0.138 ± 0.003 s** | **—** |
+| HastyHex | 7.252 ± 0.779 s | 52.7× |
+| xxd | 26.938 ± 0.280 s | 195.6× |
+
+### 16MiB canonical
+
+| Tool | Mean wall time | fasthex speedup |
+|---|---:|---:|
+| **fasthex 0.3.8** | **3.6 ± 0.0 ms** | **—** |
+| HastyHex | 21.1 ± 0.1 ms | 5.9× |
+| hexyl | 131.7 ± 0.7 ms | 36.6× |
+| xxd | 86.3 ± 1.2 ms | 24.0× |
+| hexdump | 934.4 ± 6.7 ms | 259.6× |
+
+### 16MiB plain hex
+
+| Tool | Mean wall time | fasthex speedup |
+|---|---:|---:|
+| **fasthex 0.3.8** | **4.5 ± 0.5 ms** | **—** |
+| xxd | 57.2 ± 0.6 ms | 12.7× |
 
 Reproduce with Hyperfine:
 
