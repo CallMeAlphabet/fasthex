@@ -44,49 +44,27 @@ fasthex /path/to/file
 
 | Tool | Mean wall time | fasthex speedup |
 |---|---:|---:|
-| **fasthex 0.3.8** | **0.138 ± 0.003 s** | **—** |
-| HastyHex | 7.252 ± 0.779 s | 52.7× |
-| xxd | 26.938 ± 0.280 s | 195.6× |
+| **fasthex 0.6.0** | **137.7 ms** | **—** |
+| HastyHex | 6.927 s | 50.3× |
+| xxd | 27.600 s | 200.4× |
 
 ### 16MiB canonical
 
 | Tool | Mean wall time | fasthex speedup |
 |---|---:|---:|
-| **fasthex 0.3.8** | **3.6 ± 0.0 ms** | **—** |
-| HastyHex | 21.1 ± 0.1 ms | 5.9× |
-| hexyl | 131.7 ± 0.7 ms | 36.6× |
-| xxd | 86.3 ± 1.2 ms | 24.0× |
-| hexdump | 934.4 ± 6.7 ms | 259.6× |
+| **fasthex 0.6.0** | **2.1 ms** | **—** |
+| HastyHex | 22.8 ms | 10.9× |
+| hexyl | 134.2 ms | 63.9× |
+| xxd | 89.1 ms | 42.4× |
+| hexdump | 957.2 ms | 455.8× |
 
 ### 16MiB plain hex
 
 | Tool | Mean wall time | fasthex speedup |
 |---|---:|---:|
-| **fasthex 0.3.8** | **4.5 ± 0.5 ms** | **—** |
-| xxd | 57.2 ± 0.6 ms | 12.7× |
+| **fasthex 0.6.0** | **2.0 ms** | **—** |
+| xxd | 58.9 ms | 29.4× |
 
-Reproduce with Hyperfine:
-
-```bash
-hyperfine --shell=default --warmup 0 --runs 2 \
-  --prepare 'cat "$HOME/benchmark-inputs/random-5GiB.bin" > /dev/null' \
-  './target/release/fasthex "$HOME/benchmark-inputs/random-5GiB.bin" > /dev/null' \
-  '/tmp/hastyhex/hastyhex -p -f < "$HOME/benchmark-inputs/random-5GiB.bin" > /dev/null'
-
-hyperfine --shell=default --warmup 0 --runs 2 \
-  'xxd -g 1 -c 16 "$HOME/benchmark-inputs/random-5GiB.bin" > /dev/null'
-
-hyperfine --shell=default --warmup 1 --runs 3 \
-  './target/release/fasthex /tmp/fasthex-16MiB.bin > /dev/null' \
-  'xxd -g 1 -c 16 /tmp/fasthex-16MiB.bin > /dev/null' \
-  'hexdump -v -C /tmp/fasthex-16MiB.bin > /dev/null' \
-  'hexyl --color=never --border=none --character-table=ascii -v /tmp/fasthex-16MiB.bin > /dev/null' \
-  '/tmp/hastyhex/hastyhex -p -f < /tmp/fasthex-16MiB.bin > /dev/null'
-
-hyperfine --shell=default --warmup 1 --runs 10 \
-  './target/release/fasthex -p /tmp/fasthex-16MiB.bin > /dev/null' \
-  'xxd -p -c 0 /tmp/fasthex-16MiB.bin > /dev/null'
-```
 
 ## Uninstall
 
@@ -142,7 +120,7 @@ fasthex /path/to/file | less
 ## Example Output
 
 ```
-❯ fasthex3 /bin/ls | head
+❯ fasthex /bin/ls | head
 00000000: 7f 45 4c 46 02 01 01 00  00 00 00 00 00 00 00 00  |.ELF............|
 00000010: 03 00 3e 00 01 00 00 00  f0 54 00 00 00 00 00 00  |..>......T......|
 00000020: 40 00 00 00 00 00 00 00  a8 73 02 00 00 00 00 00  |@........s......|
@@ -175,7 +153,7 @@ fasthex /path/to/file | less
 ### Full Help
 
 ```
-fasthex 0.3.7 - a very fast hex dumper
+fasthex 0.6.0 - a very fast hex dumper
 
 Usage:
   fasthex [options] [file]...

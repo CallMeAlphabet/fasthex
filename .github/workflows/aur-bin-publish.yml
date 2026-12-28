@@ -1,7 +1,5 @@
 name: aur-bin-publish
 
-# Runs after the release workflow has finished uploading binaries, so
-# the AUR package is never bumped before the assets it points at exist.
 on:
   workflow_run:
     workflows: ["release"]
@@ -12,6 +10,16 @@ jobs:
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Read version
+        id: v
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Install tools
         run: pacman -Sy --noconfirm base-devel git openssh pacman-contrib
 
@@ -31,8 +39,8 @@ jobs:
           git clone ssh://aur@aur.archlinux.org/fasthex-bin.git /tmp/aur-bin
           cd /tmp/aur-bin
 
-          NEW_VERSION=${{ github.event.workflow_run.run_number }}
-          sed -i "s/^pkgver=.*/pkgver=$NEW_VERSION/" PKGBUILD
+          grep -q '^epoch=' PKGBUILD || sed -i '1i epoch=1' PKGBUILD
+          sed -i "s/^pkgver=.*/pkgver=${{ steps.v.outputs.version }}/" PKGBUILD
           sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
 
           useradd -m builduser
@@ -46,7 +54,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes to push"
           else
-            git commit -m "Auto-bump to build $NEW_VERSION"
+            git commit -m "release ${{ steps.v.outputs.version }}"
             git push
           fi
         env:

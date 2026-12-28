@@ -1,5 +1,3 @@
-#![cfg_attr(simd_portable, feature(portable_simd))]
-
 #![allow(clippy::missing_safety_doc)]
 #![allow(clippy::too_many_arguments)]
 
@@ -42,28 +40,7 @@ fn grow_pipe(fd: libc::c_int, want: libc::c_int) {
 static HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 static HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
-#[cfg(simd_portable)]
-use std::simd::Simd;
-
-#[cfg(simd_portable)]
-#[inline(always)]
-fn encode_hex16_portable(src: &[u8], lut: &[u8; 16], dst: &mut [u8]) {
-    type V = Simd<u8, 16>;
-    let v = V::from_slice(&src[..16]);
-    let lo = v & V::splat(0x0f);
-    let hi = v >> 4;
-    let lutv = V::from_array(*lut);
-    let hlo = lutv.swizzle_dyn(lo);
-    let hhi = lutv.swizzle_dyn(hi);
-    let mut out = [0u8; 32];
-    for i in 0..16 {
-        out[i * 2] = hhi[i];
-        out[i * 2 + 1] = hlo[i];
-    }
-    dst[..32].copy_from_slice(&out);
-}
-
-#[cfg(not(simd_portable))]
+#[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
 fn encode_hex16_portable(src: &[u8], lut: &[u8; 16], dst: &mut [u8]) {
     for i in 0..16 {
@@ -72,6 +49,20 @@ fn encode_hex16_portable(src: &[u8], lut: &[u8; 16], dst: &mut [u8]) {
         dst[i * 2 + 1] = lut[(b & 0x0f) as usize];
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn encode_hex16_ssse3(src: *const u8, lut: *const u8, dst: *mut u8) { unsafe {
+    let raw = _mm_loadu_si128(src as *const __m128i);
+    let m0f = _mm_set1_epi8(0x0f);
+    let lo = _mm_and_si128(raw, m0f);
+    let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m0f);
+    let lutv = _mm_loadu_si128(lut as *const __m128i);
+    let hlo = _mm_shuffle_epi8(lutv, lo);
+    let hhi = _mm_shuffle_epi8(lutv, hi);
+    _mm_storeu_si128(dst as *mut __m128i, _mm_unpacklo_epi8(hhi, hlo));
+    _mm_storeu_si128(dst.add(16) as *mut __m128i, _mm_unpackhi_epi8(hhi, hlo));
+}}
 
 #[inline]
 fn cpu_avx2() -> bool {
@@ -1142,6 +1133,105 @@ fn spawn_writer(recv_data: Receiver<Vec<u8>>, send_free: Sender<Vec<u8>>, nbuf: 
     })
 }
 
+fn populate_pages() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| matches!(env::var("FASTHEX_POPULATE").as_deref(), Ok("1")))
+}
+
+static PF_FORMAT: AtomicU64 = AtomicU64::new(0);
+static PF_WAIT: AtomicU64 = AtomicU64::new(0);
+static PF_WRITE: AtomicU64 = AtomicU64::new(0);
+static PF_BLOCKS: AtomicU64 = AtomicU64::new(0);
+
+fn nowrite_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| matches!(env::var("FASTHEX_NOWRITE").as_deref(), Ok("1")))
+}
+
+fn prof_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| matches!(env::var("FASTHEX_PROFILE").as_deref(), Ok("1")))
+}
+
+fn pf_add(slot: &AtomicU64, t: std::time::Instant) {
+    slot.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+fn zap_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(env::var("FASTHEX_ZAP").as_deref(), Ok("0")))
+}
+
+#[cfg(target_os = "linux")]
+fn zap_parallel(ptr: *const u8, len: usize) {
+    if len == 0 || !zap_enabled() {
+        return;
+    }
+    
+    
+    let logical = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let nthr = logical.max(worker_threads()).max(1).min(len >> 22).max(1);
+    let chunk = (len / nthr + (1 << 21) - 1) & !((1 << 21) - 1);
+    std::thread::scope(|sc| {
+        for t in 0..nthr {
+            let off = t * chunk;
+            if off >= len {
+                break;
+            }
+            let l = chunk.min(len - off);
+            let p = unsafe { ptr.add(off) } as usize;
+            sc.spawn(move || unsafe {
+                libc::madvise(p as *mut libc::c_void, l, libc::MADV_DONTNEED);
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn populate_range(ptr: *const u8, len: usize) { unsafe {
+    if len == 0 { return; }
+    libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_POPULATE_READ);
+}}
+
+fn ring_depth() -> usize {
+    use std::sync::OnceLock;
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        env::var("FASTHEX_RING")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| (1..=8).contains(&n))
+            .unwrap_or(2)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn physical_cores() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    let mut seen: Vec<(u32, u32)> = Vec::new();
+    let (mut pid, mut cid) = (None, None);
+    for line in text.lines().chain(std::iter::once("")) {
+        if let Some(v) = line.strip_prefix("physical id") {
+            pid = v.split(':').nth(1).and_then(|x| x.trim().parse().ok());
+        } else if let Some(v) = line.strip_prefix("core id") {
+            cid = v.split(':').nth(1).and_then(|x| x.trim().parse().ok());
+        } else if line.trim().is_empty() {
+            if let (Some(p), Some(c)) = (pid, cid) {
+                if !seen.contains(&(p, c)) {
+                    seen.push((p, c));
+                }
+            }
+            pid = None;
+            cid = None;
+        }
+    }
+    if seen.is_empty() { None } else { Some(seen.len()) }
+}
+
 fn worker_threads() -> usize {
     let logical = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     if let Some(n) = env::var("RAYON_NUM_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0) {
@@ -1156,6 +1246,18 @@ fn worker_threads() -> usize {
                 return (logical / 2).max(2).min(logical);
             }
         }
+        
+        
+        
+        
+        
+        
+        
+        if let Some(phys) = physical_cores() {
+            if phys >= 4 && phys < logical {
+                return phys;
+            }
+        }
     }
     logical
 }
@@ -1163,7 +1265,6 @@ fn worker_threads() -> usize {
 struct OrderedOut {
     fd:        libc::c_int,
     fifo:      bool,
-    splice_ok: AtomicBool,
     total:     AtomicU64,
     reuse_gap: u64,
 }
@@ -1187,7 +1288,7 @@ impl OrderedOut {
             }
         }
         let reuse_gap = REUSE_GAP.max(pipe_sz * 4);
-        Self { fd, fifo, splice_ok: AtomicBool::new(fifo), total: AtomicU64::new(0), reuse_gap }
+        Self { fd, fifo, total: AtomicU64::new(0), reuse_gap }
     }
 
     fn consumed(&self, end: u64) -> bool {
@@ -1199,28 +1300,16 @@ impl OrderedOut {
         unsafe { libc::poll(&mut p, 1, -1); }
     }
 
-    fn write_iov(&self, iov: &mut [libc::iovec]) -> io::Result<bool> {
+    fn write_iov(&self, iov: &mut [libc::iovec]) -> io::Result<()> {
         let mut first = 0usize;
-        let mut spliced = false;
         while first < iov.len() {
             if iov[first].iov_len == 0 {
                 first += 1;
                 continue;
             }
             let cnt = (iov.len() - first).min(1024) as libc::c_int;
-            let use_splice = cfg!(target_os = "linux") && self.splice_ok.load(Ordering::Relaxed);
-            let n = if use_splice {
-                #[cfg(target_os = "linux")]
-                { unsafe { libc::vmsplice(self.fd, iov[first..].as_ptr(), cnt as usize, 0) } }
-                #[cfg(not(target_os = "linux"))]
-                { 0 }
-            } else {
-                unsafe { libc::writev(self.fd, iov[first..].as_ptr(), cnt) }
-            };
+            let n = unsafe { libc::writev(self.fd, iov[first..].as_ptr(), cnt) };
             if n > 0 {
-                if use_splice {
-                    spliced = true;
-                }
                 let mut left = n as usize;
                 while left > 0 {
                     let l = iov[first].iov_len;
@@ -1243,11 +1332,10 @@ impl OrderedOut {
             match e.raw_os_error() {
                 Some(libc::EINTR) => continue,
                 Some(libc::EAGAIN) => { self.wait_writable(); continue; }
-                Some(libc::EINVAL) | Some(libc::ENOSYS) if use_splice => { self.splice_ok.store(false, Ordering::Relaxed); continue; }
                 _ => return Err(e),
             }
         }
-        Ok(spliced)
+        Ok(())
     }
 }
 
@@ -1266,11 +1354,13 @@ where
     if nblocks == 0 {
         return Ok(());
     }
+    let prof = prof_on();
+    let t_wall = std::time::Instant::now();
     let ring = if out.fifo {
         let per = (nthreads * buf_cap) as u64;
         (((out.reuse_gap + per - 1) / per) as usize + 2).max(3)
     } else {
-        2
+        ring_depth()
     };
     let nbufs = nthreads * ring;
     let mut bufs: Vec<Vec<u8>> = (0..nbufs).map(|_| vec![0u8; buf_cap]).collect();
@@ -1298,7 +1388,7 @@ where
                 let t = turn.load(Ordering::Relaxed);
                 if slots[t % nslots].seq.load(Ordering::Relaxed) != t + 1 { return; }
             }
-            if writing.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err() {
+            if writing.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
                 return;
             }
             loop {
@@ -1321,25 +1411,30 @@ where
                     break;
                 }
                 let base = out.total.load(Ordering::Relaxed);
-                match out.write_iov(&mut iov) {
-                    Ok(spliced) => {
+                let t_iov = std::time::Instant::now();
+                let res = if nowrite_on() { Ok(()) } else { out.write_iov(&mut iov) };
+                if prof {
+                    pf_add(&PF_WRITE, t_iov);
+                }
+                match res {
+                    Ok(()) => {
                         let mut acc = base;
                         for &(b, len) in &ids {
                             acc += len as u64;
-                            ends[b].store(if spliced { acc + 2 } else { 1 }, Ordering::Release);
+                            ends[b].store(1, Ordering::Release);
                         }
                         out.total.store(acc, Ordering::Release);
                         turn.store(t + ids.len(), Ordering::Release);
                     }
                     Err(e) => {
                         *error.lock().unwrap() = Some(e);
-                        failed.store(true, Ordering::SeqCst);
+                        failed.store(true, Ordering::Release);
                     }
                 }
             }
-            writing.store(false, Ordering::SeqCst);
-            let t = turn.load(Ordering::SeqCst);
-            if failed.load(Ordering::SeqCst) || slots[t % nslots].seq.load(Ordering::SeqCst) != t + 1 {
+            writing.store(false, Ordering::Release);
+            let t = turn.load(Ordering::Acquire);
+            if failed.load(Ordering::Acquire) || slots[t % nslots].seq.load(Ordering::Acquire) != t + 1 {
                 return;
             }
         }
@@ -1361,6 +1456,7 @@ where
                 loop {
                     let b = tid * ring + k;
                     let mut spins = 0u32;
+                    let t_wait = std::time::Instant::now();
                     loop {
                         if failed.load(Ordering::Relaxed) {
                             return;
@@ -1377,8 +1473,8 @@ where
                             drain();
                         }
                         if e > 1 && spins % 64 == 0 {
-                            let claimed = next.load(Ordering::SeqCst);
-                            if claimed < nblocks && turn.load(Ordering::SeqCst) >= claimed {
+                            let claimed = next.load(Ordering::Acquire);
+                            if claimed < nblocks && turn.load(Ordering::Acquire) >= claimed {
                                 let mut fresh = vec![0u8; buf_cap];
                                 #[cfg(target_os = "linux")]
                                 unsafe { libc::madvise(fresh.as_ptr() as *mut libc::c_void, fresh.len(), libc::MADV_HUGEPAGE); }
@@ -1396,26 +1492,55 @@ where
                             thread::sleep(std::time::Duration::from_micros(10));
                         }
                     }
+                    if prof {
+                        pf_add(&PF_WAIT, t_wait);
+                    }
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= nblocks {
                         return;
                     }
                     let base = bases[b].load(Ordering::Relaxed);
                     let buf = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, buf_cap) };
+                    let t_fmt = std::time::Instant::now();
                     let len = format(buf, i);
+                    if prof {
+                        pf_add(&PF_FORMAT, t_fmt);
+                        PF_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                    }
                     ends[b].store(0, Ordering::Relaxed);
                     let s = &slots[i % nslots];
                     s.ptr.store(base, Ordering::Relaxed);
                     s.len.store(len, Ordering::Relaxed);
                     s.buf.store(b, Ordering::Relaxed);
-                    s.seq.store(i + 1, Ordering::SeqCst);
-                    if !writing.load(Ordering::SeqCst) { drain(); }
+                    s.seq.store(i + 1, Ordering::Release);
+                    if !writing.load(Ordering::Acquire) { drain(); }
                     k = (k + 1) % ring;
                 }
             });
         }
     });
     drain();
+    if prof {
+        let wall = t_wall.elapsed().as_secs_f64() * 1e3;
+        let fmt = PF_FORMAT.load(Ordering::Relaxed) as f64 / 1e6;
+        let wait = PF_WAIT.load(Ordering::Relaxed) as f64 / 1e6;
+        let wr = PF_WRITE.load(Ordering::Relaxed) as f64 / 1e6;
+        let blocks = PF_BLOCKS.load(Ordering::Relaxed);
+        eprintln!("profile: pipeline {wall:.1} ms, {nblocks} blocks, {nthreads} workers, \
+                   pipeline ends at {:.1} ms of the process",
+                  prog_ms());
+        eprintln!("profile: setup (open, map, plan) took {:.1} ms",
+                  prog_ms() - wall);
+        eprintln!("  format  {fmt:9.1} ms total = {:5.2} threads busy ({:4.1}% of {} )",
+                  fmt / wall, fmt / wall / nthreads as f64 * 100.0, nthreads);
+        eprintln!("  waiting {wait:9.1} ms total = {:5.2} threads blocked on a buffer",
+                  wait / wall);
+        eprintln!("  writev  {wr:9.1} ms total = {:5.1}% of wall in the writer",
+                  wr / wall * 100.0);
+        eprintln!("  per block: format {:.1} us, wait {:.1} us",
+                  if blocks > 0 { fmt * 1e3 / blocks as f64 } else { 0.0 },
+                  if blocks > 0 { wait * 1e3 / blocks as f64 } else { 0.0 });
+    }
     if out.fifo {
         for b in bufs {
             std::mem::forget(b);
@@ -2801,8 +2926,10 @@ macro_rules! fast_pair_vbmi_body {
 unsafe fn format_pairs_vbmi_run(dst: *mut u8, src: *const u8, off: u64, pairs: usize,
                                 lut: &[u8; 16], k: CanonKernel, row_len: usize) { unsafe {
     let lutp = lut.as_ptr();
+    let nta = nta_prefetch();
     let mut i = 0usize;
     while i + 1 < pairs {
+        if nta { _mm_prefetch(src.add(i * 32 + 2048) as *const i8, _MM_HINT_NTA); }
         let o8 = hex_offsets4!(off.wrapping_add((i * 32) as u64), lutp);
         fast_pair_vbmi_body!(dst.add(i * row_len * 2), src.add(i * 32), o8[0], o8[1], lutp, &k, row_len);
         fast_pair_vbmi_body!(dst.add((i + 1) * row_len * 2), src.add((i + 1) * 32), o8[2], o8[3], lutp, &k, row_len);
@@ -2811,6 +2938,155 @@ unsafe fn format_pairs_vbmi_run(dst: *mut u8, src: *const u8, off: u64, pairs: u
     if i < pairs {
         let o8 = hex_offsets4!(off.wrapping_add((i * 32) as u64), lutp);
         fast_pair_vbmi_body!(dst.add(i * row_len * 2), src.add(i * 32), o8[0], o8[1], lutp, &k, row_len);
+    }
+}}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,ssse3,sse4.1,avx512f,avx512bw,avx512vl,avx512vbmi")]
+unsafe fn canon_pair79(dst: *mut u8, src: *const u8, o0: u64, o1: u64, lutp: *const u8,
+                       idx0: __m512i, idx1: __m512i, constants: __m256i) { unsafe {
+    let raw = _mm256_loadu_si256(src as *const __m256i);
+    let hex = vbmi_hex32!(raw, lutp);
+    std::ptr::write_unaligned(dst as *mut u64, o0);
+    std::ptr::write_unaligned(dst.add(8) as *mut u16, 0x203a);
+    let d1 = dst.add(79);
+    std::ptr::write_unaligned(d1 as *mut u64, o1);
+    std::ptr::write_unaligned(d1.add(8) as *mut u16, 0x203a);
+    let pr = _mm256_and_si256(
+        _mm256_cmpgt_epi8(raw, _mm256_set1_epi8(0x1f)),
+        _mm256_cmpgt_epi8(_mm256_set1_epi8(0x7f), raw));
+    let asc = _mm256_blendv_epi8(_mm256_set1_epi8(b'.' as i8), raw, pr);
+    let panel = _mm512_inserti64x4(_mm512_castsi256_si512(asc), constants, 1);
+    let p0 = dst.add(10);
+    let p1 = d1.add(10);
+    _mm512_storeu_si512(p0 as *mut _, _mm512_permutex2var_epi8(hex, idx0, panel));
+    _mm512_storeu_si512(p1 as *mut _, _mm512_permutex2var_epi8(hex, idx1, panel));
+    let a0 = _mm256_castsi256_si128(asc);
+    let a1 = _mm256_extracti128_si256(asc, 1);
+    let t0 = (_mm_cvtsi128_si32(_mm_srli_si128(a0, 13)) as u32 & 0x00ff_ffff) | 0x7c00_0000;
+    let t1 = (_mm_cvtsi128_si32(_mm_srli_si128(a1, 13)) as u32 & 0x00ff_ffff) | 0x7c00_0000;
+    std::ptr::write_unaligned(p0.add(64) as *mut u32, t0);
+    std::ptr::write_unaligned(p1.add(64) as *mut u32, t1);
+    *p0.add(68) = b'\n';
+    *p1.add(68) = b'\n';
+}}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,ssse3,sse4.1,avx512f,avx512bw,avx512vl,avx512vbmi")]
+unsafe fn format_pairs_vbmi_run79(dst: *mut u8, src: *const u8, off: u64, pairs: usize,
+                                  lut: &[u8; 16]) { unsafe {
+    let lutp = lut.as_ptr();
+    let idx0 = _mm512_loadu_si512(CANON_VBMI_IDX[0].as_ptr() as *const _);
+    let idx1 = _mm512_loadu_si512(CANON_VBMI_IDX[1].as_ptr() as *const _);
+    let constants = _mm256_loadu_si256(CANON_VBMI_PANEL.as_ptr() as *const __m256i);
+    let mut i = 0usize;
+    while i < pairs {
+        let o8 = hex_offsets4!(off.wrapping_add((i * 32) as u64), lutp);
+        canon_pair79(dst.add(i * 158), src.add(i * 32), o8[0], o8[1], lutp, idx0, idx1, constants);
+        i += 1;
+    }
+}}
+
+#[cfg(target_arch = "x86_64")]
+const CANON_ROW_LEN: usize = 79;
+
+#[cfg(target_arch = "x86_64")]
+const fn canon_pair_src(p: usize) -> u8 {
+    let r = p / CANON_ROW_LEN;
+    let pos = p % CANON_ROW_LEN;
+    let asc_b: u8 = if r == 0 { 0 } else { 16 };
+    let off_b: u8 = if r == 0 { 32 } else { 40 };
+    if pos < 8 { return 64 + off_b + pos as u8; }
+    if pos == 8 { return 64 + 48; }              
+    if pos == 9 { return 64 + 49; }              
+    if pos >= 10 && pos < 34 {
+        let q = pos - 10;
+        let (j, c) = (q / 3, q % 3);
+        if c == 2 { return 64 + 50; }            
+        return (r * 32 + 2 * j + c) as u8;
+    }
+    if pos >= 34 && pos < 58 {
+        let q = pos - 34;
+        let (j, c) = (8 + q / 3, q % 3);
+        if c == 0 { return 64 + 50; }            
+        return (r * 32 + 2 * j + c - 1) as u8;
+    }
+    if pos == 58 || pos == 59 { return 64 + 50; }
+    if pos == 60 || pos == 77 { return 64 + 52; } 
+    if pos == 78 { return 64 + 54; }              
+    64 + asc_b + (pos - 61) as u8                 
+}
+
+#[cfg(target_arch = "x86_64")]
+const fn canon_pair_win(lo: usize) -> [u8; 64] {
+    let mut idx = [114u8; 64];
+    let mut i = 0usize;
+    while i < 64 {
+        let p = lo + i;
+        if p < 2 * CANON_ROW_LEN { idx[i] = canon_pair_src(p); }
+        i += 1;
+    }
+    idx
+}
+
+#[cfg(target_arch = "x86_64")]
+static CANON_V3_W0: [u8; 64] = canon_pair_win(0);
+#[cfg(target_arch = "x86_64")]
+static CANON_V3_W1: [u8; 64] = canon_pair_win(64);
+#[cfg(target_arch = "x86_64")]
+static CANON_V3_W2: [u8; 64] = canon_pair_win(126);
+#[cfg(target_arch = "x86_64")]
+static CANON_V3_CONSTS: [u8; 16] = [b':', b' ', b' ', b' ', b'|', b'|', b'\n', 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+#[cfg(target_arch = "x86_64")]
+fn canon_c79_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| matches!(env::var("FASTHEX_KERNEL").as_deref(), Ok("c79")))
+}
+
+fn canon_v3_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| matches!(env::var("FASTHEX_KERNEL").as_deref(), Ok("v3")))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn nta_prefetch() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(env::var("FASTHEX_NTA").as_deref(), Ok("0")))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,ssse3,sse4.1,avx512f,avx512bw,avx512vl,avx512vbmi")]
+unsafe fn format_pairs_v3_run(dst: *mut u8, src: *const u8, off: u64, pairs: usize, lut: &[u8; 16]) { unsafe {
+    let lutp = lut.as_ptr();
+    let w0 = _mm512_loadu_si512(CANON_V3_W0.as_ptr() as *const _);
+    let w1 = _mm512_loadu_si512(CANON_V3_W1.as_ptr() as *const _);
+    let w2 = _mm512_loadu_si512(CANON_V3_W2.as_ptr() as *const _);
+    let c128 = _mm_loadu_si128(CANON_V3_CONSTS.as_ptr() as *const __m128i);
+    let nta = nta_prefetch();
+    let mut i = 0usize;
+    while i < pairs {
+        if nta { _mm_prefetch(src.add(i * 32 + 2048) as *const i8, _MM_HINT_NTA); }
+        let raw = _mm256_loadu_si256(src.add(i * 32) as *const __m256i);
+        let hex = vbmi_hex32!(raw, lutp);
+        let pr = _mm256_and_si256(
+            _mm256_cmpgt_epi8(raw, _mm256_set1_epi8(0x1f)),
+            _mm256_cmpgt_epi8(_mm256_set1_epi8(0x7f), raw));
+        let asc = _mm256_blendv_epi8(_mm256_set1_epi8(b'.' as i8), raw, pr);
+        let o8 = hex_offsets4!(off.wrapping_add((i * 32) as u64), lutp);
+        let plo = _mm_unpacklo_epi64(_mm_cvtsi64_si128(o8[0] as i64),
+                                     _mm_cvtsi64_si128(o8[1] as i64));
+        let hi = _mm256_inserti128_si256(_mm256_castsi128_si256(plo), c128, 1);
+        let b = _mm512_inserti64x4(_mm512_castsi256_si512(asc), hi, 1);
+        let d = dst.add(i * 2 * CANON_ROW_LEN);
+        _mm512_storeu_si512(d as *mut _, _mm512_permutex2var_epi8(hex, w0, b));
+        _mm512_storeu_si512(d.add(64) as *mut _, _mm512_permutex2var_epi8(hex, w1, b));
+        _mm256_storeu_si256(d.add(126) as *mut __m256i,
+                            _mm512_castsi512_si256(_mm512_permutex2var_epi8(hex, w2, b)));
+        i += 1;
     }
 }}
 
@@ -2873,6 +3149,16 @@ unsafe fn format_pair_fast(dst: *mut u8, src: *const u8, o8: [u64; 2],
 unsafe fn format_pairs_fast_run(dst: *mut u8, src: *const u8, off: u64, pairs: usize,
                                 lut: &[u8; 16], k: CanonKernel, row_len: usize) { unsafe {
     if cpu_avx512_vbmi() {
+        #[cfg(target_arch = "x86_64")]
+        if row_len == CANON_ROW_LEN && k.has_ascii && k.nl == b'\n' && canon_v3_enabled() {
+            format_pairs_v3_run(dst, src, off, pairs, lut);
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if row_len == CANON_ROW_LEN && k.has_ascii && k.nl == b'\n' && canon_c79_enabled() {
+            format_pairs_vbmi_run79(dst, src, off, pairs, lut);
+            return;
+        }
         format_pairs_vbmi_run(dst, src, off, pairs, lut, k, row_len);
         return;
     }
@@ -3502,11 +3788,7 @@ fn read_le_u64(src: &[u8], len: usize, endian: Endian) -> u64 {
 unsafe fn plain_blocks(dst: *mut u8, src: *const u8, blocks: usize, upper: bool) { unsafe {
     let lut = if upper { HEX_UPPER } else { HEX_LOWER };
     for i in 0..blocks {
-        encode_hex16_portable(
-            std::slice::from_raw_parts(src.add(i * 16), 16),
-            lut,
-            std::slice::from_raw_parts_mut(dst.add(i * 32), 32),
-        );
+        encode_hex16_ssse3(src.add(i * 16), lut.as_ptr(), dst.add(i * 32));
     }
 }}
 
@@ -3549,6 +3831,8 @@ fn run_plain_mmap(opts: &Options, data: &[u8]) -> io::Result<()> {
         encode_plain_blocks(buf.as_mut_ptr(), data.as_ptr().add(first * 32), count, upper, vbmi);
         count * 64
     })?;
+    #[cfg(target_os = "linux")]
+    zap_parallel(data.as_ptr(), data.len());
 
     let mut so = io::stdout().lock();
     if tail_len > 0 {
@@ -4657,12 +4941,28 @@ fn tune_threads() {
     }
 }
 
+fn prog_t0() -> std::time::Instant {
+    use std::sync::OnceLock;
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    *T0.get_or_init(std::time::Instant::now)
+}
+
+fn prog_ms() -> f64 {
+    prog_t0().elapsed().as_secs_f64() * 1e3
+}
+
 fn main() -> io::Result<()> {
+    prog_t0();
+    let prof = prof_on();
     let r = run_app();
     #[cfg(unix)]
     if r.is_ok() {
         unsafe {
             let _ = std::io::Write::flush(&mut std::io::stdout());
+            if prof {
+                eprintln!("profile: process total {:.1} ms (exit teardown included from here)",
+                          prog_ms());
+            }
             libc::_exit(0);
         }
     }
@@ -5341,12 +5641,63 @@ fn run_parallel_mmap(
 
     let nthreads = worker_threads().min(blocks_list.len()).max(1);
     let out = OrderedOut::new();
+    let do_populate = populate_pages();
+    if prof_on() {
+        let branch = if use_min { "min (pairs_min_run)"
+            } else if use_octal { "octal (octal_run)"
+            } else if use_fours { "fours (fours_run, 8 rows per call)"
+            } else if use_pairs && core.full.fast.is_some()
+                && core.opts.border == BorderStyle::None && !core.opts.no_position
+                && !core.opts.offset_dec { "pairs fast (pairs_fast_run, 256 rows per call)"
+            } else if use_pairs { "pairs generic (pair_masks, 8 rows per call)"
+            } else { "generic (format_row per row)" };
+        let ring_now = if out.fifo { -1 } else { ring_depth() as i64 };
+        eprintln!("profile: kernel {branch}");
+        eprintln!("profile: geometry rows/block {} ({} B in, {} B out), buf_cap {} B, \
+                   {} blocks, {} threads, ring {}, hw_fast {}",
+                  block_rows, block_rows * width, block_rows * row_max, buf_cap,
+                  blocks_list.len(), nthreads, ring_now, core.full.fast.is_some());
+    }
     run_ordered(&out, nthreads, blocks_list.len(), buf_cap, |buf, i| {
         let (start, rows, row_len) = blocks_list[i];
         let payload = rows * row_len;
+        #[cfg(target_os = "linux")]
+        if do_populate {
+            let off = start * width;
+            let len = (rows * width).min(file_sz.saturating_sub(off));
+            unsafe { populate_range(data.as_ptr().add(off), len) };
+        }
         format_block(&mut buf[..payload], start, rows, row_len);
         payload
     })?;
+
+    if prof_on() {
+        
+        
+        let mut scratch = vec![0u8; buf_cap];
+        let i = blocks_list.len() / 2;
+        let (start, rows, row_len) = blocks_list[i];
+        let payload = rows * row_len;
+        let reps = 16;
+        let t0 = std::time::Instant::now();
+        for _ in 0..reps {
+            format_block(&mut scratch[..payload], start, rows, row_len);
+        }
+        let per = t0.elapsed().as_secs_f64() / reps as f64;
+        eprintln!("profile: one hot block reformatted {reps}x = {:.1} us/block \
+                   ({:.1} GiB/s in, single thread)",
+                  per * 1e6, (rows * width) as f64 / per / 1e9);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let t_zap = std::time::Instant::now();
+        zap_parallel(data.as_ptr(), data.len());
+        if prof_on() {
+            eprintln!("profile: zip teardown (page tables) took {:.1} ms, now at {:.1} ms",
+                      t_zap.elapsed().as_secs_f64() * 1e3, prog_ms());
+        }
+    }
 
     let mut so = io::stdout().lock();
     if tail_len > 0 {

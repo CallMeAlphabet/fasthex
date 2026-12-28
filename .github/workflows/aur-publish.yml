@@ -15,10 +15,18 @@ jobs:
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: v
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Install tools
         run: pacman -Sy --noconfirm base-devel git openssh
 
-      - name: Set up SSH, clone, bump version, and push to AUR
+      - name: Clone, update, and push to AUR
         run: |
           set -e
           mkdir -p /tmp/ssh
@@ -27,21 +35,14 @@ jobs:
           export GIT_SSH_COMMAND="ssh -i /tmp/ssh/aur_key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
 
           git clone ssh://aur@aur.archlinux.org/fasthex.git /tmp/aur-repo
-
-          echo "=== Diagnostic: checking clone result ==="
-          ls -la /tmp/aur-repo
-          echo "=== git status ==="
-          git -C /tmp/aur-repo status
-          echo "=== end diagnostic ==="
-
           cd /tmp/aur-repo
 
-          NEW_VERSION=$GITHUB_RUN_NUMBER
-          sed -i "s/^pkgver=.*/pkgver=$NEW_VERSION/" PKGBUILD
+          grep -q '^epoch=' PKGBUILD || sed -i '1i epoch=1' PKGBUILD
+          sed -i "s/^pkgver=.*/pkgver=${{ steps.v.outputs.version }}/" PKGBUILD
           sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
           sed -i "s|^_commit=.*|_commit=$GITHUB_SHA|" PKGBUILD
-          sed -i "s/TOOLCHAIN=stable/TOOLCHAIN=nightly/" PKGBUILD
-          sed -i "s/'cargo'/'rustup'/" PKGBUILD
+          sed -i "s/TOOLCHAIN=nightly/TOOLCHAIN=stable/" PKGBUILD
+          sed -i "s/'rustup'/'cargo'/" PKGBUILD
 
           useradd -m builduser
           chown -R builduser:builduser /tmp/aur-repo
@@ -54,7 +55,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes to push"
           else
-            git commit -m "Auto-bump to build $GITHUB_RUN_NUMBER"
+            git commit -m "release ${{ steps.v.outputs.version }}"
             git push
           fi
         env:

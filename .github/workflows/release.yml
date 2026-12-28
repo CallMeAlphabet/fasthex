@@ -57,10 +57,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-          components: rust-src
 
       - name: Install cross
         if: matrix.use_cross
@@ -119,17 +118,20 @@ jobs:
           merge-multiple: true
           if-no-files-found: warn
 
-      - name: Move latest tag to this commit
+      - name: Tag the build
         run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          git tag -f "v$VERSION" "$GITHUB_SHA"
+          git push -f origin "refs/tags/v$VERSION"
           git tag -f latest "$GITHUB_SHA"
           git push -f origin refs/tags/latest
+          echo "VERSION=$VERSION" >> $GITHUB_ENV
 
       - name: Create/update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
+          tag_name: v${{ env.VERSION }}
           target_commitish: ${{ github.sha }}
-          name: Latest build
+          name: v${{ env.VERSION }}
           make_latest: true
           files: artifacts/*
-
