@@ -44,7 +44,7 @@ fasthex /path/to/file
 
 | Tool | Mean wall time | fasthex speedup |
 |---|---:|---:|
-| **fasthex 0.6.0** | **137.7 ms** | **—** |
+| **fasthex 0.6.1** | **137.7 ms** | **—** |
 | HastyHex | 6.927 s | 50.3× |
 | xxd | 27.600 s | 200.4× |
 
@@ -52,7 +52,7 @@ fasthex /path/to/file
 
 | Tool | Mean wall time | fasthex speedup |
 |---|---:|---:|
-| **fasthex 0.6.0** | **2.1 ms** | **—** |
+| **fasthex 0.6.1** | **2.1 ms** | **—** |
 | HastyHex | 22.8 ms | 10.9× |
 | hexyl | 134.2 ms | 63.9× |
 | xxd | 89.1 ms | 42.4× |
@@ -62,7 +62,7 @@ fasthex /path/to/file
 
 | Tool | Mean wall time | fasthex speedup |
 |---|---:|---:|
-| **fasthex 0.6.0** | **2.0 ms** | **—** |
+| **fasthex 0.6.1** | **2.0 ms** | **—** |
 | xxd | 58.9 ms | 29.4× |
 
 
@@ -153,7 +153,7 @@ fasthex /path/to/file | less
 ### Full Help
 
 ```
-fasthex 0.6.0 - a very fast hex dumper
+fasthex 0.6.1 - a very fast hex dumper
 
 Usage:
   fasthex [options] [file]...

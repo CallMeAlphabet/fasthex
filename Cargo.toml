@@ -1,6 +1,6 @@
 [package]
 name = "fasthex"
-version = "0.6.0"
+version = "0.6.1"
 description = "a very fast hex dumper"
 license = "Apache-2.0"
 repository = "https://github.com/CallMeAlphabet/fasthex"

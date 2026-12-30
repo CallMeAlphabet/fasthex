@@ -6212,3 +6212,234 @@ fn run_streaming(
 
     out.flush()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Options, String> {
+        let raw: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        parse_args_from(&raw)
+    }
+
+    #[test]
+    fn defaults_match_documented_values() {
+        let o = parse(&[]).unwrap();
+        assert_eq!(o.mode, DisplayMode::Canonical);
+        assert_eq!(o.width, 16);
+        assert_eq!(o.group, 1);
+        assert_eq!(o.endian, Endian::Big);
+        assert_eq!(o.border, BorderStyle::None);
+        assert_eq!(o.color, ColorWhen::Auto);
+        assert_eq!(o.scheme, ColorScheme::Default);
+        assert_eq!(o.table, CharTable::Ascii);
+        assert_eq!(o.skip, 0);
+        assert_eq!(o.jump, 0);
+        assert_eq!(o.length, None);
+        assert_eq!(o.max_lines, None);
+        assert_eq!(o.reverse_jump, None);
+        assert_eq!(o.include_name, None);
+        assert!(!o.no_ascii);
+        assert!(!o.minimal);
+        assert!(!o.no_position);
+        assert!(!o.uppercase);
+        assert!(!o.offset_dec);
+        assert!(!o.squeeze);
+        assert!(!o.quiet);
+        assert!(o.formats.is_empty());
+        assert!(o.files.is_empty());
+    }
+
+    #[test]
+    fn short_mode_flags() {
+        assert_eq!(parse(&["-x"]).unwrap().mode, DisplayMode::OneByteHex);
+        assert_eq!(parse(&["-X"]).unwrap().mode, DisplayMode::TwoByteHex);
+        assert_eq!(parse(&["-o"]).unwrap().mode, DisplayMode::OneByteOctal);
+        assert_eq!(parse(&["-O"]).unwrap().mode, DisplayMode::TwoByteOctal);
+        assert_eq!(parse(&["-d"]).unwrap().mode, DisplayMode::OneByteDecimal);
+        assert_eq!(parse(&["-D"]).unwrap().mode, DisplayMode::TwoByteDecimal);
+        assert_eq!(parse(&["-c"]).unwrap().mode, DisplayMode::OneByteChar);
+        assert_eq!(parse(&["-b"]).unwrap().mode, DisplayMode::Binary);
+        assert_eq!(parse(&["-p"]).unwrap().mode, DisplayMode::Plain);
+        assert_eq!(parse(&["-i"]).unwrap().mode, DisplayMode::CInclude);
+        assert_eq!(parse(&["-r"]).unwrap().mode, DisplayMode::Reverse);
+    }
+
+    #[test]
+    fn long_mode_flags() {
+        assert_eq!(parse(&["--hex"]).unwrap().mode, DisplayMode::OneByteHex);
+        assert_eq!(parse(&["--hex-wide"]).unwrap().mode, DisplayMode::TwoByteHex);
+        assert_eq!(parse(&["--octal"]).unwrap().mode, DisplayMode::OneByteOctal);
+        assert_eq!(parse(&["--decimal-wide"]).unwrap().mode, DisplayMode::TwoByteDecimal);
+        assert_eq!(parse(&["--chars"]).unwrap().mode, DisplayMode::OneByteChar);
+        assert_eq!(parse(&["--binary"]).unwrap().mode, DisplayMode::Binary);
+        assert_eq!(parse(&["--plain"]).unwrap().mode, DisplayMode::Plain);
+        assert_eq!(parse(&["--include"]).unwrap().mode, DisplayMode::CInclude);
+        assert_eq!(parse(&["--reverse"]).unwrap().mode, DisplayMode::Reverse);
+    }
+
+    #[test]
+    fn boolean_flags() {
+        let o = parse(&["-A", "-P", "-u", "-w", "-q"]).unwrap();
+        assert!(o.no_ascii);
+        assert!(o.no_position);
+        assert!(o.uppercase);
+        assert!(o.squeeze);
+        assert!(o.quiet);
+
+        let o = parse(&["--no-ascii", "--no-position", "--uppercase", "--squeeze", "--quiet", "--minimal", "--offset-dec"]).unwrap();
+        assert!(o.no_ascii);
+        assert!(o.no_position);
+        assert!(o.uppercase);
+        assert!(o.squeeze);
+        assert!(o.quiet);
+        assert!(o.minimal);
+        assert!(o.offset_dec);
+    }
+
+    #[test]
+    fn combined_boolean_short_flags() {
+        let o = parse(&["-APqw"]).unwrap();
+        assert!(o.no_ascii);
+        assert!(o.no_position);
+        assert!(o.quiet);
+        assert!(o.squeeze);
+        assert!(!o.uppercase);
+    }
+
+    #[test]
+    fn width_forms() {
+        assert_eq!(parse(&["-W", "8"]).unwrap().width, 8);
+        assert_eq!(parse(&["-W8"]).unwrap().width, 8);
+        assert_eq!(parse(&["--width=8"]).unwrap().width, 8);
+        assert_eq!(parse(&["--width", "8"]).unwrap().width, 8);
+        assert!(parse(&["-W", "0"]).is_err());
+        assert!(parse(&["-W"]).is_err());
+    }
+
+    #[test]
+    fn group_accepts_only_documented_widths() {
+        for g in ["1", "2", "4", "8"] {
+            assert_eq!(parse(&["-g", g]).unwrap().group, g.parse().unwrap());
+        }
+        for g in ["3", "0", "16", "x"] {
+            assert!(parse(&["-g", g]).is_err());
+        }
+    }
+
+    #[test]
+    fn endian_and_border() {
+        assert_eq!(parse(&["-E", "little"]).unwrap().endian, Endian::Little);
+        assert_eq!(parse(&["--endian=big"]).unwrap().endian, Endian::Big);
+        assert!(parse(&["-E", "middle"]).is_err());
+
+        assert_eq!(parse(&["-B", "unicode"]).unwrap().border, BorderStyle::Unicode);
+        assert_eq!(parse(&["--border=ascii"]).unwrap().border, BorderStyle::Ascii);
+        assert!(parse(&["-B", "double"]).is_err());
+    }
+
+    #[test]
+    fn byte_range_flags() {
+        assert_eq!(parse(&["-s", "10"]).unwrap().skip, 10);
+        assert_eq!(parse(&["-s", "-10"]).unwrap().skip, -10);
+        assert_eq!(parse(&["--skip=0x10"]).unwrap().skip, 16);
+        assert_eq!(parse(&["-n", "5k"]).unwrap().length, Some(5120));
+        assert_eq!(parse(&["--length=1kb"]).unwrap().length, Some(1000));
+        assert_eq!(parse(&["-j", "-4"]).unwrap().jump, -4);
+        assert_eq!(parse(&["--jump=4"]).unwrap().jump, 4);
+        assert_eq!(parse(&["-m", "3"]).unwrap().max_lines, Some(3));
+        assert_eq!(parse(&["--max-lines=3"]).unwrap().max_lines, Some(3));
+    }
+
+    #[test]
+    fn color_scheme_and_table() {
+        assert_eq!(parse(&["-L", "always"]).unwrap().color, ColorWhen::Always);
+        assert_eq!(parse(&["--color=never"]).unwrap().color, ColorWhen::Never);
+        assert!(parse(&["-L", "sometimes"]).is_err());
+
+        assert_eq!(parse(&["-S", "gradient"]).unwrap().scheme, ColorScheme::Gradient);
+        assert_eq!(parse(&["--scheme=type"]).unwrap().scheme, ColorScheme::Type);
+        assert!(parse(&["-S", "rainbow"]).is_err());
+
+        assert_eq!(parse(&["-T", "braille"]).unwrap().table, CharTable::Braille);
+        assert_eq!(parse(&["--table=cp437"]).unwrap().table, CharTable::Cp437);
+        assert!(parse(&["-T", "wingdings"]).is_err());
+    }
+
+    #[test]
+    fn format_flag_needs_quotes() {
+        assert_eq!(parse(&["-F", "\"%02x\\n\""]).unwrap().formats.len(), 1);
+        assert_eq!(parse(&["--format=\"%02x\""]).unwrap().formats.len(), 1);
+        assert!(parse(&["-F", "%02x\n"]).is_err());
+        assert!(parse(&["--format=%02x"]).is_err());
+    }
+
+    #[test]
+    fn unknown_options_are_rejected() {
+        assert!(parse(&["-Z"]).is_err());
+        assert!(parse(&["--frobnicate"]).is_err());
+        assert!(parse(&["--width"]).is_err());
+    }
+
+    #[test]
+    fn positionals_are_files() {
+        assert_eq!(parse(&["a.bin"]).unwrap().files, vec!["a.bin".to_string()]);
+        assert_eq!(
+            parse(&["-x", "a.bin", "b.bin"]).unwrap().files,
+            vec!["a.bin".to_string(), "b.bin".to_string()]
+        );
+    }
+
+    #[test]
+    fn double_dash_collects_the_rest_as_files() {
+        let o = parse(&["-x", "--", "-y", "--plain"]).unwrap();
+        assert_eq!(o.mode, DisplayMode::OneByteHex);
+        assert_eq!(o.files, vec!["-y".to_string(), "--plain".to_string()]);
+    }
+
+    #[test]
+    fn dash_stays_a_file_before_and_after_double_dash() {
+        assert_eq!(parse(&["-"]).unwrap().files, vec!["-".to_string()]);
+        assert_eq!(parse(&["--", "-"]).unwrap().files, vec!["-".to_string()]);
+        assert_eq!(parse(&["-", "--"]).unwrap().files, vec!["-".to_string()]);
+        assert_eq!(
+            parse(&["--", "-", "b.bin"]).unwrap().files,
+            vec!["-".to_string(), "b.bin".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_size_unsigned_units() {
+        assert_eq!(parse_size_unsigned("0").unwrap(), 0);
+        assert_eq!(parse_size_unsigned("16").unwrap(), 16);
+        assert_eq!(parse_size_unsigned("1k").unwrap(), 1024);
+        assert_eq!(parse_size_unsigned("1K").unwrap(), 1024);
+        assert_eq!(parse_size_unsigned("1kib").unwrap(), 1024);
+        assert_eq!(parse_size_unsigned("1kb").unwrap(), 1000);
+        assert_eq!(parse_size_unsigned("2M").unwrap(), 2 << 20);
+        assert_eq!(parse_size_unsigned("1gb").unwrap(), 1_000_000_000);
+        assert_eq!(parse_size_unsigned("0x1f").unwrap(), 31);
+        assert_eq!(parse_size_unsigned(" 8 ").unwrap(), 8);
+    }
+
+    #[test]
+    fn parse_size_unsigned_rejects_junk() {
+        assert!(parse_size_unsigned("").is_err());
+        assert!(parse_size_unsigned("k").is_err());
+        assert!(parse_size_unsigned("1q").is_err());
+        assert!(parse_size_unsigned("0xzz").is_err());
+        assert!(parse_size_unsigned("99999999999999999999999").is_err());
+        assert!(parse_size_unsigned("18446744073709551616k").is_err());
+    }
+
+    #[test]
+    fn parse_size_signed_handles_negatives() {
+        assert_eq!(parse_size_signed("5").unwrap(), 5);
+        assert_eq!(parse_size_signed("-5").unwrap(), -5);
+        assert_eq!(parse_size_signed("-0x10").unwrap(), -16);
+        assert_eq!(parse_size_signed("-1k").unwrap(), -1024);
+        assert!(parse_size_signed("").is_err());
+        assert!(parse_size_signed("-").is_err());
+        assert!(parse_size_signed("99999999999999999999999").is_err());
+    }
+}
